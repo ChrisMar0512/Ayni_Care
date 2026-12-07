@@ -1,10 +1,57 @@
 import { prisma } from '../prisma/client';
 import { sendMetaWhatsAppMessage } from './meta-whatsapp.service';
+import { formatLimaDate, formatLimaTime, getLimaDayStartUtc } from '../utils/lima-time';
+
+interface ConfirmedMedEntry {
+  name?: string;
+  taken?: boolean;
+  reason?: string | null;
+}
+
+const IGNORED_SYMPTOMS = new Set([
+  'ninguno',
+  'ninguna',
+  'sin síntomas reportados',
+  'sin sintomas reportados',
+  'revisión requerida',
+]);
 
 /**
- * Genera y envía el reporte diario consolidado (20:30 hrs) al WhatsApp del hijo cuidador.
+ * Calcula la adherencia semanal real a partir de los CallLogs de los últimos 7 días en Lima.
+ */
+const calculateWeeklyAdherenceText = (
+  weeklyLogs: Array<{ status: string; medsConfirmed: unknown }>
+): string => {
+  if (weeklyLogs.length === 0) return 'Sin registros previos';
+
+  let totalMeds = 0;
+  let takenMeds = 0;
+
+  for (const log of weeklyLogs) {
+    const meds = Array.isArray(log.medsConfirmed) ? (log.medsConfirmed as ConfirmedMedEntry[]) : [];
+    for (const med of meds) {
+      totalMeds += 1;
+      if (med.taken) takenMeds += 1;
+    }
+  }
+
+  if (totalMeds > 0) {
+    const pct = Math.round((takenMeds / totalMeds) * 100);
+    return `${pct}% (${takenMeds}/${totalMeds} tomas confirmadas)`;
+  }
+
+  const answered = weeklyLogs.filter((l) => l.status === 'answered' || l.status === 'completed').length;
+  const pct = Math.round((answered / weeklyLogs.length) * 100);
+  return `${pct}% (${answered}/${weeklyLogs.length} llamadas contestadas)`;
+};
+
+/**
+ * Genera y envía el reporte diario consolidado (20:30 hrs Lima) al WhatsApp del hijo cuidador.
  */
 export const sendDailyNightReportForFamily = async (familyId: string): Promise<boolean> => {
+  const todayStartLima = getLimaDayStartUtc(0);
+  const weekStartLima = getLimaDayStartUtc(6);
+
   const family = await prisma.family.findUnique({
     where: { id: familyId },
     include: {
@@ -13,7 +60,7 @@ export const sendDailyNightReportForFamily = async (familyId: string): Promise<b
           callLogs: {
             where: {
               createdAt: {
-                gte: new Date(new Date().setHours(0, 0, 0, 0)), // llamadas de hoy
+                gte: weekStartLima,
               },
             },
             orderBy: { createdAt: 'asc' },
@@ -37,26 +84,27 @@ export const sendDailyNightReportForFamily = async (familyId: string): Promise<b
 
   const senior = family.elderly;
   const caregiver = family.members[0];
-  const todayCalls = senior.callLogs || [];
+  const weeklyLogs = senior.callLogs || [];
+  const todayCalls = weeklyLogs.filter((call) => call.createdAt >= todayStartLima);
 
-  // Calcular tomas confirmadas
   const confirmedMeds: string[] = [];
   const missedMeds: string[] = [];
-  let reportedMood = 'Tranquilo y sereno';
-  let reportedSymptoms = 'Sin molestias reportadas';
+  const symptomList: string[] = [];
+  let reportedMood = 'Sin registro hoy';
 
   for (const call of todayCalls) {
-    if (call.mood) reportedMood = call.mood;
-    if (call.symptoms && call.symptoms !== 'Ninguno') reportedSymptoms = call.symptoms;
+    if (call.mood && call.mood !== 'No determinado') {
+      reportedMood = call.mood;
+    }
 
-    const meds = (call.medsConfirmed as any[]) || [];
+    if (call.symptoms && !IGNORED_SYMPTOMS.has(call.symptoms.trim().toLowerCase())) {
+      symptomList.push(call.symptoms.trim());
+    }
+
+    const meds = Array.isArray(call.medsConfirmed) ? (call.medsConfirmed as ConfirmedMedEntry[]) : [];
+    const timeStr = formatLimaTime(call.createdAt);
+
     for (const med of meds) {
-      const timeStr = new Date(call.createdAt).toLocaleTimeString('es-PE', {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-      });
-
       if (med.taken) {
         confirmedMeds.push(`✅ ${timeStr} — *${med.name}* (Confirmado)`);
       } else {
@@ -65,22 +113,20 @@ export const sendDailyNightReportForFamily = async (familyId: string): Promise<b
     }
   }
 
-  const dateStr = new Date().toLocaleDateString('es-PE', {
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-  });
+  const reportedSymptoms = symptomList.length > 0 ? Array.from(new Set(symptomList)).join('; ') : 'Sin molestias reportadas';
+  const adherenceSummary = calculateWeeklyAdherenceText(weeklyLogs);
+  const dateStr = formatLimaDate(new Date());
 
   const reportText =
     `🌿 *Reporte Nocturno Yuyay — ${senior.name}*\n` +
     `📅 _${dateStr}_\n\n` +
     `💊 *Supervisión de Medicamentos:*\n` +
-    (confirmedMeds.length > 0 ? confirmedMeds.join('\n') + '\n' : '• Sin tomas registradas hoy.\n') +
+    (confirmedMeds.length > 0 ? confirmedMeds.join('\n') + '\n' : '• Sin tomas confirmadas hoy.\n') +
     (missedMeds.length > 0 ? '\n*Tomas pendientes/omitidas:*\n' + missedMeds.join('\n') + '\n' : '') +
     `\n😊 *Estado de ánimo:* ${reportedMood}\n` +
     `🩺 *Bienestar físico:* ${reportedSymptoms}\n` +
-    `📞 *Llamadas completadas hoy:* ${todayCalls.length}\n\n` +
-    `📊 *Adherencia semanal estimada:* 92%\n\n` +
+    `📞 *Llamadas registradas hoy:* ${todayCalls.length}\n\n` +
+    `📊 *Adherencia últimos 7 días:* ${adherenceSummary}\n\n` +
     `_Yuyay: Cuidando a quienes cuidaron de ti._`;
 
   if (caregiver.phone) {

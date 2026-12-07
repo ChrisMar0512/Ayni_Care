@@ -1,6 +1,7 @@
 import { prisma } from '../prisma/client';
 import { dispatchOutboundCall, handleMissedCallAttempt } from './yuyay-call.service';
 import { runDailyNightReportJob } from './yuyay-report.service';
+import { getLimaDateTimeParts, getLimaDayStartUtc, LimaDateTimeParts } from '../utils/lima-time';
 
 let lastNightlyReportDate: string | null = null;
 let schedulerInterval: NodeJS.Timeout | null = null;
@@ -8,46 +9,63 @@ let schedulerInterval: NodeJS.Timeout | null = null;
 /**
  * Obtiene la hora actual formateada en Lima (HH:mm) y la fecha (YYYY-MM-DD)
  */
-export const getLimaCurrentTime = (): { timeStr: string; dateStr: string; hour: number; minute: number } => {
-  const now = new Date();
-  const timeFormatter = new Intl.DateTimeFormat('es-PE', {
-    timeZone: 'America/Lima',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+export const getLimaCurrentTime = (): LimaDateTimeParts => getLimaDateTimeParts();
 
-  const dateFormatter = new Intl.DateTimeFormat('es-PE', {
-    timeZone: 'America/Lima',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
-
-  const timeStr = timeFormatter.format(now);
-  const dateStr = dateFormatter.format(now);
-  const [hourStr, minStr] = timeStr.split(':');
-
-  return {
-    timeStr,
-    dateStr,
-    hour: parseInt(hourStr, 10),
-    minute: parseInt(minStr, 10),
-  };
+/**
+ * Convierte una hora "HH:mm" a minutos desde las 00:00.
+ */
+const parseMinutesOfDay = (hhmm: string): number | null => {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!match) return null;
+  const h = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
 };
 
 /**
- * 1. Procesa llamadas programadas para la hora actual
+ * Reinicia al estado 'pending' las llamadas completadas o fallidas de días anteriores en hora de Lima,
+ * permitiendo que la programación diaria vuelva a ejecutarse cada día de forma autónoma.
+ */
+export const resetPastDayScheduledCalls = async (): Promise<number> => {
+  try {
+    const todayStartLima = getLimaDayStartUtc(0);
+    const result = await prisma.scheduledCall.updateMany({
+      where: {
+        status: { in: ['completed', 'failed', 'no_answer', 'calling'] },
+        OR: [
+          { lastCallAt: { lt: todayStartLima } },
+          { AND: [{ lastCallAt: null }, { updatedAt: { lt: todayStartLima } }] },
+        ],
+      },
+      data: {
+        status: 'pending',
+        retryCount: 0,
+      },
+    });
+
+    if (result.count > 0) {
+      console.log(`[Yuyay Scheduler] 🔄 ${result.count} llamada(s) diarias reiniciadas para hoy (Lima).`);
+    }
+    return result.count;
+  } catch (err: any) {
+    console.warn('[Yuyay Scheduler] Aviso al reiniciar llamadas del día:', err.message || err);
+    return 0;
+  }
+};
+
+/**
+ * 1. Procesa llamadas programadas para la hora actual (con ventana de gracia de 5 min ante reinicios).
  */
 export const processDueScheduledCalls = async (): Promise<number> => {
   try {
-    const { timeStr } = getLimaCurrentTime();
+    const { hour, minute } = getLimaDateTimeParts();
+    const nowMinutes = hour * 60 + minute;
+    const todayStartLima = getLimaDayStartUtc(0);
 
-    // Buscar llamadas pendientes en la hora actual
-    const dueCalls = await prisma.scheduledCall.findMany({
+    const pendingCalls = await prisma.scheduledCall.findMany({
       where: {
         status: 'pending',
-        scheduledTime: timeStr,
       },
       include: {
         elderly: true,
@@ -55,15 +73,34 @@ export const processDueScheduledCalls = async (): Promise<number> => {
     });
 
     let triggeredCount = 0;
-    for (const call of dueCalls) {
+    for (const call of pendingCalls) {
       if (!call.elderly.phone) continue;
+
+      // Respetar rechazo explícito de consentimiento (Ley N.° 29733)
+      if (!call.elderly.consentVerbal && call.elderly.consentDate !== null) {
+        continue;
+      }
+
+      // Evitar doble disparo en el mismo día en Lima
+      if (call.lastCallAt && call.lastCallAt >= todayStartLima) {
+        continue;
+      }
+
+      const scheduledMinutes = parseMinutesOfDay(call.scheduledTime);
+      if (scheduledMinutes === null) continue;
+
+      // Ventana de 0 a 5 minutos después de la hora programada
+      const diffMinutes = nowMinutes - scheduledMinutes;
+      if (diffMinutes < 0 || diffMinutes > 5) continue;
+
+      const needsInduction = !call.elderly.consentVerbal && call.elderly.consentDate === null;
 
       try {
         await dispatchOutboundCall({
           elderlyId: call.elderlyId,
           scheduledCallId: call.id,
-          timeSlot: (call.timeSlot as any) || 'mañana',
-          isInduction: false,
+          timeSlot: (call.timeSlot as 'mañana' | 'tarde' | 'noche') || 'mañana',
+          isInduction: needsInduction,
         });
         triggeredCount++;
       } catch (err: any) {
@@ -79,30 +116,39 @@ export const processDueScheduledCalls = async (): Promise<number> => {
 };
 
 /**
- * 2. Procesa reintentos espaciados (a los 15 y 30 minutos) y protocolo de 3er intento
+ * 2. Procesa reintentos espaciados (a los 15 y 30 minutos), llamadas colgadas sin webhook y protocolo de 3er intento.
  */
 export const processRetriesAndMissedCalls = async (): Promise<number> => {
   try {
     const now = new Date();
 
-    // Llamadas sin contestar
-    const missedCalls = await prisma.scheduledCall.findMany({
+    const activeOrMissedCalls = await prisma.scheduledCall.findMany({
       where: {
-        status: 'no_answer',
+        status: { in: ['no_answer', 'calling'] },
         retryCount: { lt: 3 },
       },
     });
 
     let retryTriggered = 0;
 
-    for (const call of missedCalls) {
+    for (const call of activeOrMissedCalls) {
       if (!call.lastCallAt) continue;
 
       const elapsedMs = now.getTime() - new Date(call.lastCallAt).getTime();
       const elapsedMinutes = Math.floor(elapsedMs / (60 * 1000));
 
-      // Si ya pasaron 15 minutos (intento 1) o 30 minutos (intento 2)
-      const shouldRetry = (call.retryCount === 1 && elapsedMinutes >= 15) || (call.retryCount === 2 && elapsedMinutes >= 30);
+      // Si una llamada quedó en 'calling' por más de 10 minutos sin recibir webhook, registrarla como intento fallido
+      if (call.status === 'calling') {
+        if (elapsedMinutes >= 10) {
+          await handleMissedCallAttempt(call.id);
+        }
+        continue;
+      }
+
+      // Reintentos espaciados: 15 minutos después del intento 1, y 30 minutos después del intento 2
+      const shouldRetry =
+        (call.retryCount === 1 && elapsedMinutes >= 15) ||
+        (call.retryCount === 2 && elapsedMinutes >= 30);
 
       if (shouldRetry) {
         try {
@@ -110,16 +156,13 @@ export const processRetriesAndMissedCalls = async (): Promise<number> => {
           await dispatchOutboundCall({
             elderlyId: call.elderlyId,
             scheduledCallId: call.id,
-            timeSlot: (call.timeSlot as any) || 'mañana',
+            timeSlot: (call.timeSlot as 'mañana' | 'tarde' | 'noche') || 'mañana',
             isInduction: false,
           });
           retryTriggered++;
         } catch (err: any) {
-          console.error(`[Yuyay Scheduler] Error en reintento:`, err.message);
+          console.error('[Yuyay Scheduler] Error en reintento:', err.message);
         }
-      } else if (call.retryCount >= 2 && elapsedMinutes >= 45) {
-        // Pasó el tiempo límite del último reintento sin contestar -> cerrar y disparar alerta roja
-        await handleMissedCallAttempt(call.id);
       }
     }
 
@@ -135,13 +178,13 @@ export const processRetriesAndMissedCalls = async (): Promise<number> => {
  */
 export const processNightlyConsolidatedReport = async (): Promise<boolean> => {
   try {
-    const { hour, minute, dateStr } = getLimaCurrentTime();
+    const { hour, minute, dateStr } = getLimaDateTimeParts();
 
     // Ventana de las 20:30 (8:30 PM) a las 20:35
     const isNightlyWindow = hour === 20 && minute >= 30 && minute <= 35;
 
     if (isNightlyWindow && lastNightlyReportDate !== dateStr) {
-      console.log(`[Yuyay Scheduler] 🌙 Ejecutando reporte nocturno oficial a las 20:30...`);
+      console.log('[Yuyay Scheduler] 🌙 Ejecutando reporte nocturno oficial a las 20:30...');
       lastNightlyReportDate = dateStr;
       await runDailyNightReportJob();
       return true;
@@ -159,8 +202,9 @@ export const processNightlyConsolidatedReport = async (): Promise<boolean> => {
  * Puede invocarse mediante cron externo (Vercel Cron, Railway) o internamente.
  */
 export const runSchedulerCycle = async () => {
-  const { timeStr, dateStr } = getLimaCurrentTime();
+  const { timeStr, dateStr } = getLimaDateTimeParts();
 
+  const resetCount = await resetPastDayScheduledCalls();
   const dueCalls = await processDueScheduledCalls();
   const retries = await processRetriesAndMissedCalls();
   const nightlyReportSent = await processNightlyConsolidatedReport();
@@ -169,6 +213,7 @@ export const runSchedulerCycle = async () => {
     status: 'ok',
     currentTimeLima: timeStr,
     currentDateLima: dateStr,
+    resetCount,
     dueCallsTriggered: dueCalls,
     retriesTriggered: retries,
     nightlyReportSent,

@@ -357,6 +357,39 @@ export const handleMissedCallAttempt = async (scheduledCallId: string): Promise<
 };
 
 /**
+ * Construye un system prompt dinámico y acotado (<200 tokens de contexto) para cada paciente.
+ */
+const buildVapiSystemPrompt = (context: MicroCallContext): string => {
+  const medsList =
+    context.medications.length > 0
+      ? context.medications.map((m) => `${m.name} (${m.dosage})`).join(', ')
+      : 'sus medicamentos habituales';
+
+  const conditionsText =
+    context.conditions.length > 0 ? context.conditions.join(', ') : 'ninguna registrada';
+
+  if (context.isInduction) {
+    return (
+      `Eres Yuyay, asistente cálido y respetuoso de teleasistencia telefónica en Perú. ` +
+      `Hablas con ${context.seniorName} en su llamada de inducción (franja: ${context.timeSlot}).\n` +
+      `Objetivo (<2 minutos): preséntate en nombre de su familia, explícale que lo llamarás a la hora de sus medicinas (${medsList}) para acompañarlo, ` +
+      `y solicita su consentimiento verbal expreso para recibir estas llamadas diarias y enviar el resumen nocturno a su hijo/a. ` +
+      `Haz una pregunta a la vez, habla con calma y cierra amablemente usando la herramienta de finalizar llamada.`
+    );
+  }
+
+  return (
+    `Eres Yuyay, asistente de teleasistencia telefónica para adultos mayores en Perú. Habla en español cálido, pausado y respetuoso. Haz una pregunta a la vez y mantén la llamada breve (<2.5 minutos).\n` +
+    `Paciente: ${context.seniorName} | Condiciones: ${conditionsText} | Franja: ${context.timeSlot}` +
+    (context.lastMood ? ` | Último ánimo: ${context.lastMood}` : '') +
+    `\nMedicamentos esperados hoy: ${medsList}.\n` +
+    `Flujo: 1) Saluda con cariño y pregunta cómo está. 2) Recuérdale y confirma si ya tomó cada medicamento listado (sin cambiar dosis). 3) Pregunta si siente alguna molestia física o mareo.\n` +
+    `Emergencia: Si menciona dolor/opresión en el pecho, mareo intenso, caída reciente, falta de aire o visión borrosa, pídele que se siente seguro, recomienda contactar al SAMU (106) y dile que avisarás de inmediato a su familia.\n` +
+    `Cierre: Despídete con cariño y ejecuta la herramienta de finalizar llamada.`
+  );
+};
+
+/**
  * 6. Dispara una llamada telefónica saliente (Dispatch Outbound Call).
  * Soporta Plivo SIP (Stack Yuyay Oficial), Vapi, Twilio Voice y Modo Simulación.
  */
@@ -378,6 +411,18 @@ export const dispatchOutboundCall = async (
   if (!elderly || !elderly.phone) {
     throw new Error(`Adulto mayor (${elderlyId}) no encontrado o sin número de teléfono configurado.`);
   }
+
+  const microContext: MicroCallContext = (await buildMicroContextForCall(
+    elderly.id,
+    timeSlot,
+    isInduction
+  )) || {
+    seniorName: elderly.name,
+    timeSlot,
+    medications: [],
+    conditions: elderly.conditions,
+    isInduction,
+  };
 
   const targetPhone = elderly.phone.replace(/\D/g, '');
   const plivoAuthId = process.env.PLIVO_AUTH_ID;
@@ -405,7 +450,7 @@ export const dispatchOutboundCall = async (
     try {
       const plivoEndpoint = `https://api.plivo.com/v1/Account/${plivoAuthId}/Call/`;
       const authHeader = Buffer.from(`${plivoAuthId}:${plivoAuthToken}`).toString('base64');
-      const webhookBase = process.env.BACKEND_PUBLIC_URL || 'https://api.aynicare.com';
+      const webhookBase = process.env.BACKEND_PUBLIC_URL || 'https://aynicare-production.up.railway.app';
 
       const response = await axios.post(
         plivoEndpoint,
@@ -443,6 +488,12 @@ export const dispatchOutboundCall = async (
   // 2. Vapi Voice AI (Alternativa Fast-Track)
   if (!forceSimulate && vapiApiKey && vapiPhoneNumberId && vapiAssistantId) {
     try {
+      const medsText =
+        microContext.medications.map((m) => `${m.name} (${m.dosage})`).join(', ') ||
+        'sus medicamentos habituales';
+      const conditionsText = microContext.conditions.join(', ') || 'ninguna registrada';
+      const dynamicSystemPrompt = buildVapiSystemPrompt(microContext);
+
       const response = await axios.post(
         'https://api.vapi.ai/call',
         {
@@ -453,10 +504,29 @@ export const dispatchOutboundCall = async (
             name: elderly.name,
           },
           assistantOverrides: {
+            firstMessage: isInduction
+              ? `Hola ${elderly.name}, le saluda Yuyay, el servicio de acompañamiento telefónico que coordinó su familia. ¿Tiene un minutito para conversar?`
+              : `Hola ${elderly.name}, le habla Yuyay. Qué gusto saludarle. ¿Cómo está hoy?`,
+            maxDurationSeconds: 300,
+            model: {
+              provider: 'openai',
+              model: 'gpt-4.1-mini',
+              toolIds: [process.env.VAPI_END_CALL_TOOL_ID || 'aed04a33-13ef-4ccd-aba5-72754bef3a1d'],
+              messages: [
+                {
+                  role: 'system',
+                  content: dynamicSystemPrompt,
+                },
+              ],
+            },
             variableValues: {
+              elderlyId: elderly.id,
+              scheduledCallId: scheduledCallId || '',
               seniorName: elderly.name,
               timeSlot,
-              isInduction,
+              isInduction: String(isInduction),
+              medicationsText: medsText,
+              conditionsText,
             },
           },
         },

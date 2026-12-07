@@ -136,6 +136,54 @@ export const triggerCall = async (req: Request, res: Response) => {
   }
 };
 
+const VAPI_MISSED_REASONS = new Set([
+  'customer-did-not-answer',
+  'customer-busy',
+  'voicemail',
+  'twilio-failed-to-connect-call',
+  'phone-call-provider-closed-websocket',
+]);
+
+const elderlyIncludeForWebhook = {
+  family: {
+    include: {
+      members: {
+        where: { role: 'primary_caregiver' as const, isActive: true },
+      },
+      medications: {
+        where: { isActive: true },
+      },
+    },
+  },
+};
+
+const resolveElderlyForWebhook = async (elderlyId?: string | null, seniorPhone?: string | null) => {
+  if (elderlyId) {
+    const byId = await prisma.elderlyPerson.findUnique({
+      where: { id: elderlyId },
+      include: elderlyIncludeForWebhook,
+    });
+    if (byId) return byId;
+  }
+
+  if (seniorPhone) {
+    const cleanPhone = seniorPhone.replace(/\D/g, '');
+    if (cleanPhone) {
+      const byPhone = await prisma.elderlyPerson.findFirst({
+        where: { phone: { contains: cleanPhone } },
+        include: elderlyIncludeForWebhook,
+      });
+      if (byPhone) return byPhone;
+    }
+  }
+
+  // Fallback para pruebas desde el navegador web de Vapi (sin número de celular)
+  return prisma.elderlyPerson.findFirst({
+    orderBy: { createdAt: 'desc' },
+    include: elderlyIncludeForWebhook,
+  });
+};
+
 /**
  * POST /api/yuyay/voice-webhook
  * Webhook que recibe los datos y transcripción de una llamada de voz finalizada
@@ -194,20 +242,50 @@ export const handleVoiceWebhook = async (req: Request, res: Response) => {
       vapiCall.id ||
       null;
 
-    const status = body.status || 'completed';
-    const isInduction =
-      body.isInduction ||
-      vapiCall.assistantOverrides?.variableValues?.isInduction ||
-      false;
+    const endedReason =
+      vapiMessage.endedReason ||
+      vapiCall.endedReason ||
+      body.endedReason ||
+      null;
 
-    // 1. Si la llamada no fue contestada (no_answer, busy, machine)
-    if (status === 'no_answer' || status === 'busy' || status === 'machine' || status === 'failed') {
-      if (scheduledCallId) {
-        await handleMissedCallAttempt(scheduledCallId);
+    const status = body.status || 'completed';
+    const rawIsInduction =
+      body.isInduction ??
+      vapiCall.assistantOverrides?.variableValues?.isInduction ??
+      false;
+    const isInduction = rawIsInduction === true || rawIsInduction === 'true';
+
+    const elderly = await resolveElderlyForWebhook(elderlyId, seniorPhone);
+
+    // 1. Si la llamada no fue contestada (Plivo/directo o endedReason de Vapi)
+    const isMissedCall =
+      status === 'no_answer' ||
+      status === 'busy' ||
+      status === 'machine' ||
+      status === 'failed' ||
+      (typeof endedReason === 'string' && VAPI_MISSED_REASONS.has(endedReason));
+
+    if (isMissedCall) {
+      let targetScheduledCallId: string | null = scheduledCallId || null;
+
+      if (!targetScheduledCallId && elderly) {
+        const activeCall = await prisma.scheduledCall.findFirst({
+          where: {
+            elderlyId: elderly.id,
+            status: { in: ['calling', 'no_answer', 'pending'] },
+          },
+          orderBy: { lastCallAt: 'desc' },
+        });
+        targetScheduledCallId = activeCall?.id || null;
       }
+
+      if (targetScheduledCallId) {
+        await handleMissedCallAttempt(targetScheduledCallId);
+      }
+
       return res.status(200).json({
         success: true,
-        message: `Estado de llamada '${status}' procesado con reintento.`,
+        message: `Llamada no contestada ('${endedReason || status}') procesada con reintento.`,
       });
     }
 
@@ -219,57 +297,11 @@ export const handleVoiceWebhook = async (req: Request, res: Response) => {
       });
     }
 
-    // 2. Buscar al adulto mayor por ID, teléfono o fallback al último registrado
-    let elderly = null;
-    if (elderlyId) {
-      elderly = await prisma.elderlyPerson.findUnique({
-        where: { id: elderlyId },
-        include: {
-          family: {
-            include: {
-              members: {
-                where: { role: 'primary_caregiver', isActive: true },
-              },
-            },
-          },
-        },
-      });
-    } else if (seniorPhone) {
-      const cleanPhone = seniorPhone.replace(/\D/g, '');
-      elderly = await prisma.elderlyPerson.findFirst({
-        where: { phone: { contains: cleanPhone } },
-        include: {
-          family: {
-            include: {
-              members: {
-                where: { role: 'primary_caregiver', isActive: true },
-              },
-            },
-          },
-        },
-      });
-    }
+    // 2. Analizar la transcripción con Gemini Flash enviando los medicamentos reales del paciente
+    const expectedMeds = elderly?.family?.medications?.map((m) => m.name) || [];
+    const analysis = await analyzeCallTranscript(transcript, expectedMeds, isInduction);
 
-    // Fallback: Si se probó desde el navegador web de Vapi (sin número de celular)
-    if (!elderly) {
-      elderly = await prisma.elderlyPerson.findFirst({
-        orderBy: { createdAt: 'desc' },
-        include: {
-          family: {
-            include: {
-              members: {
-                where: { role: 'primary_caregiver', isActive: true },
-              },
-            },
-          },
-        },
-      });
-    }
-
-    // 3. Analizar la transcripción con Gemini 2.0 Flash
-    const analysis = await analyzeCallTranscript(transcript, [], isInduction);
-
-    // 4. Si fue llamada de inducción, registrar consentimiento informado (Ley 29733)
+    // 3. Si fue llamada de inducción, registrar consentimiento informado (Ley 29733)
     if (isInduction && elderly && analysis.consentGranted !== undefined) {
       await processInductionConsent({
         elderlyId: elderly.id,
@@ -279,7 +311,7 @@ export const handleVoiceWebhook = async (req: Request, res: Response) => {
       });
     }
 
-    // 5. Guardar el registro de la llamada
+    // 4. Guardar el registro de la llamada
     let callLog = null;
     if (elderly) {
       callLog = await prisma.callLog.create({
@@ -299,10 +331,15 @@ export const handleVoiceWebhook = async (req: Request, res: Response) => {
         },
       });
 
-      // Si había una llamada programada pendiente, marcarla como completada
+      // Marcar como completada la llamada programada
       if (scheduledCallId) {
         await prisma.scheduledCall.update({
           where: { id: scheduledCallId },
+          data: { status: 'completed' },
+        });
+      } else {
+        await prisma.scheduledCall.updateMany({
+          where: { elderlyId: elderly.id, status: 'calling' },
           data: { status: 'completed' },
         });
       }
